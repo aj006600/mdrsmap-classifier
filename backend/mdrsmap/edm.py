@@ -4,7 +4,7 @@
 每個步驟吃的表都是同一種格式:
 
 - 第一欄是 pyEDM 要求的時間欄 TIME
-- 其餘欄位已做 min-max 正規化,其中 TARGET 欄是要建模的目標
+- 其餘欄位已做 z-score 正規化,其中 TARGET 欄是要建模的目標
 - 最後一列是要預測的那一天
 
 pyEDM 以空白分隔欄位名,所以欄位名不能含空白。
@@ -264,20 +264,21 @@ def _weighted_samples(
 ) -> tuple[pd.DataFrame, pd.Series]:
     """以離最後一列的距離加權每一列,回傳 logistic 模型 fit 用的特徵與答案。
 
-    特徵只取當天的延遲欄位。第 t 列的答案是 t + horizon 列的 TARGET,
-    也就是第 t 天的 Direction。最後 horizon + 1 列不放進來:
-    最後 horizon 列的答案還沒揭曉,多丟的一列沿用論文程式的做法。
+    特徵只取當天的延遲欄位,TARGET 以外的欄位都乘上權重。
+    第 t 列的答案是 t + horizon 列的 TARGET,也就是第 t 天的 Direction。
+    最後 horizon + 1 列不放進來:最後 horizon 列的答案還沒揭曉,
+    多丟的一列沿用論文程式的做法。
     """
     last = len(embedded) - 1
     to_last = distances[last]
     scale = np.mean(np.delete(to_last, last))
     weight = np.sqrt(np.exp(-theta * to_last / scale))
 
-    weighted = embedded.filter(like="(t-0)")
-    weighted["answer"] = weighted[_TARGET_TODAY].shift(-horizon)
-    weighted = weighted.multiply(weight, axis=0)
-    # Direction 乘上權重後不再是 0 或 1,改回二元值
-    for column in (_TARGET_TODAY, "answer"):
-        weighted[column] = weighted[column].ne(0).astype(float)
-    weighted = weighted[: -(horizon + 1)]
-    return weighted.drop(columns="answer"), weighted["answer"]
+    today = embedded.filter(like="(t-0)")
+    weighted = today.multiply(weight, axis=0)
+    weighted[_TARGET_TODAY] = today[_TARGET_TODAY]
+    # TARGET 正規化前是 0 或 1。z-score 把 1 換成正值、把 0 換成負值,
+    # 所以正值就是 Direction 為 1
+    answer = (today[_TARGET_TODAY].shift(-horizon) > 0).astype(float)
+    kept = slice(None, -(horizon + 1))
+    return weighted[kept], answer[kept]

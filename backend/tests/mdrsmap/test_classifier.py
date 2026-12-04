@@ -1,24 +1,24 @@
 """search 與 forecast 的對外行為。
 
-回歸測試以論文的 2330 資料與設定執行,驗證重構沒有改變演算法算出的結果。
+回歸測試以論文的 2330 資料與預設設定執行,驗證重構沒有改變演算法算出的結果。
 標準答案 data/2330_directions.csv 在鎖定的環境(backend 的 dev stage 容器)下
-以這個套件產生。產生時已確認:舊程式算得出的日子(到 2023-10-31 為止),
-逐日預測與搬進套件之前的論文程式完全相同。
-只有刻意改變演算法時才重新產生它。
+以這個套件產生,只有刻意改變演算法時才重新產生它。
 """
 
 import multiprocessing
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from mdrsmap import Config, forecast, search
+from mdrsmap import Config, Params, forecast, search
+from mdrsmap.edm import ModelSettings, View
 
 PAPER_HORIZON = 10
 PAPER_START = date(2023, 7, 1)
-PAPER_BACKTEST_END = "2023-10-31"
 GOLDEN = Path(__file__).parent / "data" / "2330_directions.csv"
 
 # 調小到 Search 幾秒內跑完。結果不對應論文,只用來驗證操作之間的一致性
@@ -30,12 +30,6 @@ FAST = Config(
     validation_days=20,
     random_search_trials=20,
 )
-
-
-def _actual_direction(close: pd.Series, horizon: int) -> pd.Series:
-    """詞彙表的 Direction:未來 horizon 個交易日的平均收盤價不低於當天的收盤價。"""
-    future_mean = close.rolling(horizon).mean().shift(-horizon)
-    return (future_mean >= close).astype(int)
 
 
 @pytest.fixture(scope="module")
@@ -55,13 +49,30 @@ def fast_search(fast_features):
     return search(fast_features, PAPER_HORIZON, PAPER_START, FAST)
 
 
-@pytest.mark.slow
-def test_search_keeps_backtest_accuracy_on_paper_data(paper_features, paper_search):
-    _, directions = paper_search
-    scored = directions.loc[:PAPER_BACKTEST_END]
-    actual = _actual_direction(paper_features["close"], PAPER_HORIZON).loc[scored.index]
-    # 搬進套件之前的論文程式在同一個環境下算出的準確率:83 天裡對 46 天
-    assert (scored == actual).mean() == 0.5542168674698795
+@pytest.fixture
+def sign_rule():
+    """Direction 只看 x 當天與前一天是否同號的資料,以及讀得出這條規則的 Params。
+
+    回傳特徵表、Params 與每一天的 Direction。模型的輸入只有當天的值,
+    前一天的 x 只經由 View 決定哪些列與預測日相似。theta 夠大時,模型幾乎只看
+    前一天的 x 與預測日相同的那些列,在那些列裡 Direction 完全由當天的 x 決定。
+    所以延遲欄位取自真正的前一天時,每一天的預測都等於它的 Direction。
+    """
+    days = pd.bdate_range("2022-01-03", periods=240)
+    x = pd.Series(np.random.default_rng(0).choice([-1.0, 1.0], size=len(days)), days)
+    direction = (x == x.shift(1)).astype(int)
+    # Horizon 為 1 時,Direction 是隔天的收盤價是否不低於當天
+    close = 1000 + (2 * direction - 1).cumsum().shift(1, fill_value=0)
+    params = Params(
+        horizon=1,
+        start=days[200].date(),
+        library_length=200,
+        max_lag=2,
+        features=("x",),
+        views=(View(rho=1.0, columns=("x(t-1)",)),),
+        model=ModelSettings(theta=8.0, c=1.0, l1_ratio=0.5),
+    )
+    return pd.DataFrame({"close": close, "x": x}), params, direction
 
 
 @pytest.mark.slow
@@ -89,6 +100,38 @@ def test_forecast_rejects_days_inside_library(fast_features, fast_search):
         forecast(fast_features, params, since=date(2023, 6, 30))
 
 
+def test_forecast_rejects_since_without_full_library_before_it(
+    fast_features, fast_search
+):
+    params, _ = fast_search
+    with pytest.raises(ValueError, match="Library"):
+        forecast(fast_features.iloc[1:], params, since=params.start)
+
+
+def test_prediction_ignores_rows_after_its_day(fast_features, fast_search):
+    params, searched = fast_search
+    day = searched.index[10]
+    changed = fast_features.copy()
+    changed.loc[changed.index > day] *= 3
+
+    predicted = forecast(changed, params, since=params.start)
+
+    pd.testing.assert_series_equal(predicted[:day], searched[:day])
+
+
+def test_prediction_ignores_rows_older_than_its_library(fast_features, fast_search):
+    params, searched = fast_search
+    # since 是起點之後第 10 個交易日,特徵表最舊的 10 列在它的 Library 之外
+    since = searched.index[10]
+    changed = fast_features.copy()
+    changed.iloc[:10] *= 3
+
+    for older in (changed, fast_features.iloc[10:]):
+        pd.testing.assert_series_equal(
+            forecast(older, params, since.date()), searched[since:]
+        )
+
+
 def test_search_in_spawned_process_matches_in_process(fast_features, fast_search):
     # spawn 在新的直譯器裡重新 import 套件,輸入與結果都要經過 pickle
     with multiprocessing.get_context("spawn").Pool(1) as pool:
@@ -101,3 +144,22 @@ def test_search_in_spawned_process_matches_in_process(fast_features, fast_search
 def test_search_writes_nothing_to_stdout(fast_features, capfd):
     search(fast_features.loc[:"2023-07-07"], PAPER_HORIZON, PAPER_START, FAST)
     assert capfd.readouterr().out == ""
+
+
+def test_forecast_takes_lags_from_the_days_right_before_each_day(sign_rule):
+    features, params, direction = sign_rule
+    directions = forecast(features, params, since=params.start)
+    assert directions.tolist() == direction[directions.index].tolist()
+
+
+def test_forecast_handles_feature_that_never_varied_in_library(sign_rule):
+    features, params, direction = sign_rule
+    # 例如長期沒有法人交易的股票:買賣超連續幾百天都是 0,到預測日才有值
+    last = features.index[-1]
+    features = features.assign(flat=0.0)
+    features.loc[last, "flat"] = 5.0
+    params = replace(params, features=("x", "flat"))
+
+    directions = forecast(features, params, since=last.date())
+
+    assert directions.tolist() == [direction[last]]
