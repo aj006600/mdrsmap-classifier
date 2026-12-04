@@ -277,8 +277,9 @@ def _weighted_samples(
     today = embedded.filter(like="(t-0)")
     weighted = today.multiply(weight, axis=0)
     weighted[_TARGET_TODAY] = today[_TARGET_TODAY]
-    # TARGET 正規化前是 0 或 1。z-score 把 1 換成正值、把 0 換成負值,
-    # 所以正值就是 Direction 為 1
+    # TARGET 正規化前是 0 或 1。Library 裡兩種值都有時,z-score 把 1 換成正值、
+    # 把 0 換成負值,所以正值就是 Direction 為 1。只有一種值時整欄是 0,
+    # 答案也只有一種,logistic 本來就 fit 不了
     answer = (today[_TARGET_TODAY].shift(-horizon) > 0).astype(float)
     kept = slice(None, -(horizon + 1))
     return weighted[kept], answer[kept]

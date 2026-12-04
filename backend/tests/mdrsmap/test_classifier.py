@@ -50,7 +50,7 @@ def fast_search(fast_features):
 
 
 @pytest.fixture
-def sign_rule():
+def previous_day_rule():
     """Direction 只看 x 當天與前一天是否同號的資料,以及讀得出這條規則的 Params。
 
     回傳特徵表、Params 與每一天的 Direction。模型的輸入只有當天的值,
@@ -66,7 +66,7 @@ def sign_rule():
     params = Params(
         horizon=1,
         start=days[200].date(),
-        library_length=200,
+        library_length=199,
         max_lag=2,
         features=("x",),
         views=(View(rho=1.0, columns=("x(t-1)",)),),
@@ -104,7 +104,7 @@ def test_forecast_rejects_since_without_full_library_before_it(
     fast_features, fast_search
 ):
     params, _ = fast_search
-    with pytest.raises(ValueError, match="Library"):
+    with pytest.raises(ValueError, match="湊不滿"):
         forecast(fast_features.iloc[1:], params, since=params.start)
 
 
@@ -119,17 +119,22 @@ def test_prediction_ignores_rows_after_its_day(fast_features, fast_search):
     pd.testing.assert_series_equal(predicted[:day], searched[:day])
 
 
-def test_prediction_ignores_rows_older_than_its_library(fast_features, fast_search):
+@pytest.mark.parametrize(
+    "older_rows",
+    [lambda table: table.iloc[:10] * 3, lambda table: table.iloc[:0]],
+    ids=["changed", "removed"],
+)
+def test_prediction_ignores_rows_older_than_its_library(
+    fast_features, fast_search, older_rows
+):
     params, searched = fast_search
-    # since 是起點之後第 10 個交易日,特徵表最舊的 10 列在它的 Library 之外
+    # since 是起點之後第 10 個交易日,特徵表最舊的 10 列在它用到的範圍之外
     since = searched.index[10]
-    changed = fast_features.copy()
-    changed.iloc[:10] *= 3
+    features = pd.concat([older_rows(fast_features), fast_features.iloc[10:]])
 
-    for older in (changed, fast_features.iloc[10:]):
-        pd.testing.assert_series_equal(
-            forecast(older, params, since.date()), searched[since:]
-        )
+    predicted = forecast(features, params, since.date())
+
+    pd.testing.assert_series_equal(predicted, searched[since:])
 
 
 def test_search_in_spawned_process_matches_in_process(fast_features, fast_search):
@@ -146,14 +151,16 @@ def test_search_writes_nothing_to_stdout(fast_features, capfd):
     assert capfd.readouterr().out == ""
 
 
-def test_forecast_takes_lags_from_the_days_right_before_each_day(sign_rule):
-    features, params, direction = sign_rule
+def test_forecast_takes_lags_from_the_days_right_before_each_day(previous_day_rule):
+    features, params, direction = previous_day_rule
     directions = forecast(features, params, since=params.start)
     assert directions.tolist() == direction[directions.index].tolist()
 
 
-def test_forecast_handles_feature_that_never_varied_in_library(sign_rule):
-    features, params, direction = sign_rule
+def test_forecast_still_predicts_when_a_feature_never_varied_in_library(
+    previous_day_rule,
+):
+    features, params, direction = previous_day_rule
     # 例如長期沒有法人交易的股票:買賣超連續幾百天都是 0,到預測日才有值
     last = features.index[-1]
     features = features.assign(flat=0.0)

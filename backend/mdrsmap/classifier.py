@@ -22,7 +22,11 @@ class Params:
     start: date
     """Search 時第一個預測的交易日。Search 只用特徵表裡這一天(含)以前的列。"""
     library_length: int
-    """Search 時特徵表裡 start 之前的列數。之後每一天都以它之前這麼多列當 Library。"""
+    """Library 的交易日數,之後每一天都以它之前這麼多個交易日當 Library。
+
+    Library 第一天的 Horizon 天前的 Direction 要從更早的 Horizon 個交易日算出,
+    所以預測某一天時,特徵表在它之前要有 library_length + horizon 列。
+    """
     max_lag: int
     features: tuple[str, ...]
     """CCM 選出的特徵,順序就是模型輸入欄位的順序。"""
@@ -71,7 +75,7 @@ def search(
     params = Params(
         horizon=horizon,
         start=table.index[first].date(),
-        library_length=first + horizon,
+        library_length=first,
         max_lag=config.max_lag,
         features=selected,
         views=views,
@@ -85,8 +89,8 @@ def search(
 def forecast(features: pd.DataFrame, params: Params, since: date) -> pd.Series:
     """沿用 Search 找到的參數,從 since 逐日預測到特徵表的最後一天。
 
-    features 的格式同 search。每一天的 Library 是 features 裡它之前的
-    params.library_length 列,所以 since 之前至少要有這麼多列。
+    features 的格式同 search。每一天只用到 features 裡它之前的
+    params.library_length + params.horizon 列,所以 since 之前至少要有這麼多列。
     這些列要與 Search 時的特徵表相同,結果才會與 Search 當下一次跑完的相同。
     since 不能早於 params.start:更早的日子屬於 Search 用過的 Library。
 
@@ -96,14 +100,13 @@ def forecast(features: pd.DataFrame, params: Params, since: date) -> pd.Series:
         raise ValueError(
             f"since ({since}) 早於 Search 的起點 ({params.start}),那些日子屬於 Library"
         )
-    available = int(features.index.searchsorted(pd.Timestamp(since)))
-    if available < params.library_length:
-        raise ValueError(
-            f"since ({since}) 之前只有 {available} 個交易日,"
-            f"不足 Library 的 {params.library_length} 個"
-        )
     table = _modeling_table(features, params.horizon)
-    return _directions(table, params, available - params.horizon)
+    first = int(table.index.searchsorted(pd.Timestamp(since)))
+    if first < params.library_length:
+        raise ValueError(
+            f"since ({since}) 之前的交易日湊不滿 {params.library_length} 天的 Library"
+        )
+    return _directions(table, params, first)
 
 
 def _modeling_table(features: pd.DataFrame, horizon: int) -> pd.DataFrame:
@@ -124,8 +127,7 @@ def _directions(table: pd.DataFrame, params: Params, first: int) -> pd.Series:
 
 
 def _predict_day(table: pd.DataFrame, day: int, params: Params) -> int:
-    # 建模表比特徵表少了開頭算不出 TARGET 的 Horizon 列
-    data = _library_with(table, day, params.library_length - params.horizon)
+    data = _library_with(table, day, params.library_length)
     embedded = edm.embed(data, params.features, params.max_lag)
     return edm.predict(embedded, params.views, params.model, params.horizon)
 
