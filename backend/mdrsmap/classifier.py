@@ -68,9 +68,7 @@ def search(
     target_dimension = edm.target_embedding_dimension(
         data, horizon, config.max_embedding_dimension
     )
-    selected = tuple(
-        edm.select_features(data, target_dimension, config.max_embedding_dimension)
-    )
+    selected = tuple(edm.select_features(data, horizon, config.max_embedding_dimension))
     embedded = edm.embed(data, selected, config.max_lag, target_dimension)
     views = edm.random_views(
         embedded,

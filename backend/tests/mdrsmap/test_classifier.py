@@ -49,6 +49,28 @@ def fast_search(fast_features):
     return search(fast_features, PAPER_HORIZON, PAPER_START, FAST)
 
 
+@pytest.fixture(scope="module")
+def ccm_params(fast_features):
+    """在 fast_features 加上幾個合成特徵後做 Search,回傳找到的 Params。
+
+    momentum 是過去 Horizon 天的報酬,與當天揭曉的 Forward Return 高度相關。
+    其餘各欄怎麼來、為什麼不該入選,寫在用到它的測試裡。
+    """
+    momentum = fast_features["close"].pct_change(PAPER_HORIZON).bfill()
+    rows = len(fast_features)
+    features = fast_features.assign(
+        momentum=momentum,
+        drift=np.random.default_rng(3).normal(size=rows).cumsum(),
+        fading=momentum.where(
+            np.arange(rows) < rows // 2,
+            np.random.default_rng(1).normal(0, momentum.std(), rows),
+        ),
+        faint=momentum + np.random.default_rng(2).normal(0, 6 * momentum.std(), rows),
+    )
+    params, _ = search(features, PAPER_HORIZON, PAPER_START, FAST)
+    return params
+
+
 @pytest.fixture
 def previous_day_rule():
     """Direction 只看 x 當天與前一天是否同號的資料,以及讀得出這條規則的 Params。
@@ -166,6 +188,34 @@ def test_search_predicts_when_views_need_more_columns_than_the_lags_offer():
 
     assert params.features == ()
     assert directions.index.equals(days[250:])
+
+
+def test_search_selects_a_feature_that_tracks_the_forward_return(ccm_params):
+    assert "momentum" in ccm_params.features
+
+
+def test_search_leaves_out_drifting_noise_unrelated_to_close(ccm_params):
+    # drift 是隨機漫步:與收盤價無關,但像價格一樣一天只變一點。
+    # 只看前後幾天就猜得準它的值,這不是它影響目標的證據
+    assert "drift" not in ccm_params.features
+
+
+def test_search_leaves_out_a_feature_whose_rho_falls_as_the_library_grows(
+    ccm_params,
+):
+    # fading 在特徵表的前半段就是 momentum,後半段換成同樣尺度的雜訊。
+    # Library 短的時候鄰居都在前半段,猜得準;Library 越長,鄰居混進越多後半段的列,
+    # 猜得越不準
+    assert "fading" not in ccm_params.features
+
+
+def test_search_leaves_out_a_feature_whose_final_rho_is_below_the_critical_value(
+    ccm_params,
+):
+    # faint 是 momentum 加上六倍標準差的雜訊,跟著目標但跟得很弱。
+    # 在這個種子下,它的 rho 隨 Library 長度顯著上升,用滿時卻低於臨界值。
+    # 終點低於臨界值的特徵,上升多半是碰巧,所以這裡只能用固定種子的實例
+    assert "faint" not in ccm_params.features
 
 
 def test_search_in_spawned_process_matches_in_process(fast_features, fast_search):
