@@ -33,7 +33,7 @@ TARGET = "lagged_forward_return"
 _TARGET_TODAY = f"{TARGET}(t-0)"
 
 # Horizon 天前的 Direction,也就是正規化前的 TARGET 是否不低於 0。
-# 第 t 列的 logistic 答案是第 t + Horizon 列的這個值,也就是第 t 天的 Direction
+# 正規化後的 TARGET 讀不出這個值,所以另外帶著這一欄
 LAGGED_DIRECTION = "lagged_direction"
 
 # 論文固定的亂數種子,用在多視角隨機搜尋。saga 每次 fit 也用同一個種子,
@@ -46,7 +46,7 @@ _LOGISTIC_GRID = {"l1_ratio": [0.9, 0.7, 0.5, 0.3, 0.1], "C": [100, 50, 10, 1, 0
 class View(NamedTuple):
     """多視角隨機搜尋找到的一個 View。
 
-    columns 是幾個延遲欄位的組合,第一欄是 TARGET 當天那一欄。
+    columns 是幾個延遲欄位的組合。Search 找到的 View,第一欄都是 TARGET 當天那一欄。
     rho 是用它做 Simplex、預測 TARGET 在 Horizon 天後的值時,預測與實際的相關係數。
     """
 
@@ -68,10 +68,11 @@ def target_embedding_dimension(
     """回傳 TARGET 的嵌入維度,從 2 試到 max_dimension。
 
     每一維以 Simplex 預測 TARGET 在 Horizon 天後的值,取 RMSE 最小的那一維;
-    RMSE 相同時取較小的維度。
+    RMSE 相同時取較小的維度。這個維度就是 View 的欄位數。
+    從 2 起試,View 除了 TARGET 當天那一欄,才至少有一欄是抽出來的。
     """
     rmse = {
-        e: _simplex_error(data, TARGET, TARGET, horizon, E=e)["RMSE"]
+        e: _simplex_scores(data, TARGET, TARGET, horizon, E=e)["RMSE"]
         for e in range(2, max_dimension + 1)
     }
     return min(rmse, key=rmse.get)
@@ -135,8 +136,8 @@ def embed(
     回傳的表第一欄是時間欄,最後一欄是 LAGGED_DIRECTION,
     其餘欄名形如 `close(t-0)`、`close(t-1)`。
     """
-    others = max_lag * (len(features) + 1) - 1
-    target_lags = max_lag + max(0, target_dimension - 1 - others)
+    other_count = max_lag * (len(features) + 1) - 1
+    target_lags = max_lag + max(0, target_dimension - 1 - other_count)
     parts = [Embed(dataFrame=data, E=target_lags, tau=-1, columns=TARGET)]
     if features:
         parts.insert(
@@ -173,7 +174,7 @@ def random_views(
     for _ in range(trials):
         drawn = others[rng.choice(len(others), target_dimension - 1, replace=False)]
         columns = (_TARGET_TODAY, *(str(c) for c in drawn))
-        rho = _simplex_error(
+        rho = _simplex_scores(
             embedded, " ".join(columns), _TARGET_TODAY, horizon, embedded=True
         )["rho"]
         views.append(View(float(rho), columns))
@@ -231,7 +232,7 @@ def predict(
     return int(fitted.predict(today)[0])
 
 
-def _simplex_error(
+def _simplex_scores(
     data: pd.DataFrame, columns: str, target: str, horizon: int, **settings: object
 ) -> dict[str, float]:
     """以 Simplex 預測 target 在 Horizon 天後的值,回傳 pyEDM 的 rho、RMSE 與 MAE。

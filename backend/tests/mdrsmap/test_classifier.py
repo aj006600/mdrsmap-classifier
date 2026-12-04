@@ -137,12 +137,16 @@ def test_prediction_ignores_rows_older_than_its_library(
     pd.testing.assert_series_equal(predicted, searched[since:])
 
 
-def test_every_searched_view_includes_the_target_on_its_own_day(fast_search):
+def test_every_searched_view_includes_the_forward_return_revealed_that_day(
+    fast_search,
+):
     params, _ = fast_search
     assert all(f"{TARGET}(t-0)" in view.columns for view in params.views)
 
 
-def test_target_embedding_dimension_stays_within_configured_maximum(fast_search):
+def test_target_embedding_dimension_stays_between_two_and_configured_maximum(
+    fast_search,
+):
     # 每個 View 的欄位數就是目標的嵌入維度。不設上限時,這份資料會選到超過 3 的維度
     params, _ = fast_search
     assert {len(view.columns) for view in params.views} <= set(
