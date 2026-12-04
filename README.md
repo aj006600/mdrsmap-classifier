@@ -129,9 +129,11 @@ FINMIND_TOKEN=<你的 token>
 
 ## Relation to the Thesis
 
-這個專案源自作者碩士論文的研究程式。演算法搬進 `backend/mdrsmap/` 之後維持與論文相同的做法:目標嵌入維度、CCM 特徵選擇、多視角隨機搜尋、S-map 加權距離與彈性網路 logistic 的參數選擇,亂數種子也固定。回歸測試以論文的 2330 資料與設定跑一次完整的 Search,確認逐日預測與存好的標準答案相同,重構時改壞演算法會立刻被發現。
+這個專案源自作者碩士論文的研究程式,但演算法不以論文程式為準:規格是 MDR S-map 原作者發表時附的 R 示範程式,只把最後的迴歸換成 logistic 來預測 Direction。步驟依序是目標嵌入維度、CCM 特徵選擇、多視角隨機搜尋、S-map 加權距離與彈性網路 logistic,亂數種子固定。
 
-服務的特徵改用 FinMind 的公開資料,與論文不同(見 [Features](#features)),所以服務的預測結果與論文不同,論文的準確率也不代表服務的準確率。想知道模型在某支股票上準不準,看那支股票的 Backtest。
+判斷的優先序是「正確 > 貼近 R > 貼近論文程式」。刻意與 R 不同的地方、因為是逐日預測而比 R 多做的事,以及各自的理由,見 [docs/adr/0002-follow-published-mdr-smap.md](docs/adr/0002-follow-published-mdr-smap.md)。其中一件是 Library 為滑動視窗:預測某一天時,用那一天之前固定數量的連續交易日,延遲欄位取得到真正的前幾天,最近答案已揭曉的交易日也會被用來建模。
+
+所以服務的演算法與論文程式不同,特徵也改用 FinMind 的公開資料(見 [Features](#features)),論文的準確率不代表服務的準確率。想知道模型在某支股票上準不準,看那支股票的 Backtest。回歸測試以論文的 2330 資料跑一次完整的 Search,確認逐日預測與存好的標準答案相同,重構時改壞演算法會立刻被發現。
 
 ## Docs
 
@@ -147,7 +149,7 @@ FINMIND_TOKEN=<你的 token>
 .
 ├── backend/           # uv 管理;tests/ 與 uv.lock 也在這裡
 │   ├── app/           # FastAPI、資料來源、一次執行的流程、SQLite 儲存
-│   └── mdrsmap/       # 論文的演算法,獨立於網頁 API
+│   └── mdrsmap/       # 演算法,獨立於網頁 API
 ├── frontend/          # React + Vite,由 nginx 提供靜態檔並把 /api 代理到 backend
 ├── compose.yaml       # 自架用:拉 Release 的 image,只對本機發佈埠
 ├── compose.local.yaml # 本機開發:疊在 compose.yaml 上,改從原始碼 build、後端 hot reload
