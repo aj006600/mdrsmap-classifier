@@ -129,7 +129,7 @@ FINMIND_TOKEN=<你的 token>
 
 ## Relation to the Thesis
 
-這個專案源自作者碩士論文的研究程式,但演算法不以論文程式為準:規格是 MDR S-map 原作者發表時附的 R 示範程式,只把最後的迴歸換成 logistic 來預測 Direction。步驟依序是目標嵌入維度、CCM 特徵選擇、多視角隨機搜尋、S-map 加權距離與彈性網路 logistic,亂數種子固定。
+這個專案源自作者碩士論文的研究程式,但演算法不以論文程式為準:規格是 MDR S-map 原作者發表時附的 R 示範程式,只把最後的迴歸換成 logistic 來預測 Direction。步驟依序是目標嵌入維度、CCM 特徵選擇、多視角隨機搜尋、S-map 加權距離與彈性網路 logistic,亂數種子固定。EDM 的步驟跑在 Direction 背後的連續量 Forward Return 上,目標是當天收盤後剛揭曉的那一筆;每個 View 都含它,並依預測那一天 Forward Return 的能力排名。只有最後的 logistic 預測 Direction。
 
 判斷的優先序是「正確 > 貼近 R > 貼近論文程式」。刻意與 R 不同的地方、因為是逐日預測而比 R 多做的事,以及各自的理由,見 [docs/adr/0002-follow-published-mdr-smap.md](docs/adr/0002-follow-published-mdr-smap.md)。其中一件是 Library 為滑動視窗:預測某一天時,用那一天之前固定數量的連續交易日,延遲欄位取得到真正的前幾天,最近答案已揭曉的交易日也會被用來建模。
 

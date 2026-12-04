@@ -33,5 +33,5 @@ _Avoid_: first_pred、訓練、調參
 _Avoid_: 訓練集
 
 **View**:
-用來比較兩個交易日的狀態有多相似的一組延遲欄位。Search 找出幾個 View,兩天之間的距離由這幾個 View 各自算出的距離加權而成。
+用來比較兩個交易日的狀態有多相似的一組延遲欄位。每個 View 都含當天收盤後剛揭曉的 Forward Return(Horizon 個交易日前那一天的),其餘欄位隨機抽出。Search 依每個 View 預測那一天 Forward Return 的能力排名,留下最好的幾個;兩天之間的距離由這幾個 View 各自算出的距離加權而成。
 _Avoid_: 視角組合
