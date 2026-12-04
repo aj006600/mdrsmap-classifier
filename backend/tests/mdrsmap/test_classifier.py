@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 
 from mdrsmap import Config, Params, forecast, search
-from mdrsmap.edm import ModelSettings, View
+from mdrsmap.edm import TARGET, ModelSettings, View
 
 PAPER_HORIZON = 10
 PAPER_START = date(2023, 7, 1)
@@ -24,7 +24,7 @@ GOLDEN = Path(__file__).parent / "data" / "2330_directions.csv"
 # 調小到 Search 幾秒內跑完。結果不對應論文,只用來驗證操作之間的一致性
 FAST = Config(
     top_views=5,
-    max_embedding_dimension=2,
+    max_embedding_dimension=3,
     max_lag=3,
     thetas=(1, 4),
     validation_days=20,
@@ -137,6 +137,37 @@ def test_prediction_ignores_rows_older_than_its_library(
     pd.testing.assert_series_equal(predicted, searched[since:])
 
 
+def test_every_searched_view_includes_the_forward_return_revealed_that_day(
+    fast_search,
+):
+    params, _ = fast_search
+    assert all(f"{TARGET}(t-0)" in view.columns for view in params.views)
+
+
+def test_target_embedding_dimension_stays_between_two_and_configured_maximum(
+    fast_search,
+):
+    # 每個 View 的欄位數就是目標的嵌入維度。不設上限時,這份資料會選到超過 3 的維度
+    params, _ = fast_search
+    assert {len(view.columns) for view in params.views} <= set(
+        range(2, FAST.max_embedding_dimension + 1)
+    )
+
+
+def test_search_predicts_when_views_need_more_columns_than_the_lags_offer():
+    # 收盤價是隨機漫步,在這組設定下 CCM 不會選進任何特徵。
+    # max_lag 為 1 時,除了目標當天那一欄沒有其餘的延遲欄位,而 View 至少要 2 欄
+    days = pd.bdate_range("2022-01-03", periods=300)
+    steps = np.random.default_rng(1).normal(0, 0.01, len(days))
+    features = pd.DataFrame({"close": 1000 * np.exp(np.cumsum(steps))}, days)
+    config = replace(FAST, max_lag=1, max_embedding_dimension=4)
+
+    params, directions = search(features, PAPER_HORIZON, days[250].date(), config)
+
+    assert params.features == ()
+    assert directions.index.equals(days[250:])
+
+
 def test_search_in_spawned_process_matches_in_process(fast_features, fast_search):
     # spawn 在新的直譯器裡重新 import 套件,輸入與結果都要經過 pickle
     with multiprocessing.get_context("spawn").Pool(1) as pool:
@@ -155,6 +186,38 @@ def test_forecast_takes_lags_from_the_days_right_before_each_day(previous_day_ru
     features, params, direction = previous_day_rule
     directions = forecast(features, params, since=params.start)
     assert directions.tolist() == direction[directions.index].tolist()
+
+
+@pytest.mark.parametrize("rho", [-0.5, float("nan")])
+def test_views_without_positive_rho_do_not_affect_forecast(previous_day_rule, rho):
+    features, params, _ = previous_day_rule
+    # 排除前後 Horizon 天之後,rho 偏低是常態。rho 總和為負時,
+    # 以 rho 占比當權重會讓權重反號,前一天的 x 與預測日不同的列反而變近
+    params = replace(params, views=(View(rho=0.2, columns=("x(t-1)",)),))
+    baseline = forecast(features, params, since=params.start)
+    unskilled = View(rho=rho, columns=("x(t-0)",))
+
+    directions = forecast(
+        features,
+        replace(params, views=(*params.views, unskilled)),
+        since=params.start,
+    )
+
+    pd.testing.assert_series_equal(directions, baseline)
+
+
+def test_views_still_set_the_distance_when_none_has_positive_rho(previous_day_rule):
+    features, params, _ = previous_day_rule
+    baseline = forecast(features, params, since=params.start)
+    # 兩個 View 與 params 唯一的 View 看同一欄,任何非負且總和為 1 的權重,距離都相同
+    views = (
+        View(rho=-0.3, columns=("x(t-1)",)),
+        View(rho=float("nan"), columns=("x(t-1)",)),
+    )
+
+    directions = forecast(features, replace(params, views=views), since=params.start)
+
+    pd.testing.assert_series_equal(directions, baseline)
 
 
 def test_forecast_still_predicts_when_a_feature_never_varied_in_library(

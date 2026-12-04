@@ -13,7 +13,9 @@
 
 明知與 R 不同的地方只有兩類:
 
-- **R 本身有錯的**:CCM 檢定的臨界 rho。R 的公式漏了開根號,這裡要用正確的 t / sqrt(n - 2 + t²)。
+- **R 本身有錯的**:
+  - CCM 檢定的臨界 rho。R 的公式漏了開根號,這裡要用正確的 t / sqrt(n - 2 + t²)。
+  - 多視角距離裡 View 的權重。R 直接以 rho 占比當權重,rho 為負的 View 會拿到負的權重,rho 的總和不為正時整組權重都反號。這裡 rho 不為正的 View 權重記為 0;沒有任何 View 的 rho 為正時,各 View 等權。找鄰居時排除前後 Horizon 天之後(見下一節),rho 偏低甚至為負並不少見,所以這個情況一定要處理。
 - **只為網路推估服務的功能**:R 為了推估物種之間的交互作用網路,對自身項不加罰則,並提供 adaptive elastic net。這個專案只預測一個目標的 Direction,用不到網路,所以兩者都不搬。
 
 ## Additions for time-series forecasting

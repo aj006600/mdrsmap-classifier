@@ -24,7 +24,7 @@ class Params:
     library_length: int
     """Library 的交易日數,之後每一天都以它之前這麼多個交易日當 Library。
 
-    Library 第一天的 Horizon 天前的 Direction 要從更早的 Horizon 個交易日算出,
+    Library 第一天的 Horizon 天前的 Forward Return 要從更早的 Horizon 個交易日算出,
     所以預測某一天時,特徵表在它之前要有 library_length + horizon 列。
     """
     max_lag: int
@@ -32,6 +32,11 @@ class Params:
     """CCM 選出的特徵,順序就是模型輸入欄位的順序。"""
     views: tuple[edm.View, ...]
     model: edm.ModelSettings
+
+    @property
+    def target_dimension(self) -> int:
+        """目標的嵌入維度,也就是每個 View 的欄位數。"""
+        return len(self.views[0].columns)
 
 
 def search(
@@ -60,15 +65,17 @@ def search(
     first = int(table.index.searchsorted(pd.Timestamp(start)))
     data = _library_with(table, first, first)
 
-    target_dimension = edm.target_embedding_dimension(data, config.validation_days)
+    target_dimension = edm.target_embedding_dimension(
+        data, horizon, config.max_embedding_dimension
+    )
     selected = tuple(
         edm.select_features(data, target_dimension, config.max_embedding_dimension)
     )
-    embedded = edm.embed(data, selected, config.max_lag)
+    embedded = edm.embed(data, selected, config.max_lag, target_dimension)
     views = edm.random_views(
         embedded,
         target_dimension,
-        config.validation_days,
+        horizon,
         config.random_search_trials,
         config.top_views,
     )
@@ -110,9 +117,10 @@ def forecast(features: pd.DataFrame, params: Params, since: date) -> pd.Series:
 
 
 def _modeling_table(features: pd.DataFrame, horizon: int) -> pd.DataFrame:
-    """在特徵表最後加上 Horizon 天前的 Direction,並丟掉算不出它的開頭幾列。"""
+    """在特徵表最後加上 Horizon 天前的 Forward Return,並丟掉算不出它的開頭幾列。"""
     close = features["close"]
-    lagged = (close.rolling(horizon).mean() - close.shift(horizon) >= 0).astype(float)
+    past = close.shift(horizon)
+    lagged = (close.rolling(horizon).mean() - past) / past
     return features.assign(**{edm.TARGET: lagged}).iloc[horizon:]
 
 
@@ -128,7 +136,7 @@ def _directions(table: pd.DataFrame, params: Params, first: int) -> pd.Series:
 
 def _predict_day(table: pd.DataFrame, day: int, params: Params) -> int:
     data = _library_with(table, day, params.library_length)
-    embedded = edm.embed(data, params.features, params.max_lag)
+    embedded = edm.embed(data, params.features, params.max_lag, params.target_dimension)
     return edm.predict(embedded, params.views, params.model, params.horizon)
 
 
@@ -138,6 +146,7 @@ def _library_with(table: pd.DataFrame, day: int, length: int) -> pd.DataFrame:
     每一欄以 Library 的平均與標準差做 z-score,第 day 列套用同一組平均與標準差。
     這樣第 day 列出現極端值時,Library 各列正規化後的值不會跟著改變。
     Library 裡每一列都相同的欄位沒有標準差可以除,整欄連同第 day 列都記為 0。
+    Horizon 天前的 Direction 取自正規化前的 Forward Return,另外加在最後一欄。
     """
     rows = table.iloc[day - length : day + 1].reset_index(drop=True)
     library = rows.iloc[:-1]
@@ -145,4 +154,5 @@ def _library_with(table: pd.DataFrame, day: int, length: int) -> pd.DataFrame:
     data = (rows - library.mean()) / library.std().mask(constant, 1.0)
     data.loc[:, constant] = 0.0
     data.insert(0, edm.TIME, range(1, len(data) + 1))
+    data[edm.LAGGED_DIRECTION] = (rows[edm.TARGET] >= 0).astype(float)
     return data

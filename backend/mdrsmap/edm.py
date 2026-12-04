@@ -4,8 +4,9 @@
 每個步驟吃的表都是同一種格式:
 
 - 第一欄是 pyEDM 要求的時間欄 TIME
-- 其餘欄位已做 z-score 正規化,其中 TARGET 欄是要建模的目標
-- 最後一列是要預測的那一天
+- LAGGED_DIRECTION 欄不做正規化,只當作 logistic 的答案
+- 其餘欄位已做 z-score 正規化,其中 TARGET 欄是 EDM 各步驟的目標
+- 最後一列是要預測的那一天,其餘的列是 Library
 
 pyEDM 以空白分隔欄位名,所以欄位名不能含空白。
 """
@@ -17,7 +18,7 @@ from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
-from pyEDM import CCM, Embed, EmbedDimension, Simplex
+from pyEDM import CCM, ComputeError, Embed, Simplex
 from scipy import stats
 from scipy.spatial.distance import pdist, squareform
 from sklearn.exceptions import ConvergenceWarning
@@ -26,9 +27,14 @@ from sklearn.model_selection import GridSearchCV, PredefinedSplit
 
 TIME = "Time"
 
-# 目標是 Horizon 天前的 Direction。它在當天收盤後已經揭曉,所以能當作當天的特徵
-TARGET = "lagged_direction"
+# 目標是 Horizon 天前的 Forward Return。它在當天收盤後已經揭曉,所以能當作當天的特徵。
+# EDM 的各步驟跑在這個連續量上,而不是只有 0 與 1 的 Direction
+TARGET = "lagged_forward_return"
 _TARGET_TODAY = f"{TARGET}(t-0)"
+
+# Horizon 天前的 Direction,也就是正規化前的 TARGET 是否不低於 0。
+# 正規化後的 TARGET 讀不出這個值,所以另外帶著這一欄
+LAGGED_DIRECTION = "lagged_direction"
 
 # 論文固定的亂數種子,用在多視角隨機搜尋。saga 每次 fit 也用同一個種子,
 # 同一天的模型才不會因為前面算過幾天而不同
@@ -38,9 +44,10 @@ _LOGISTIC_GRID = {"l1_ratio": [0.9, 0.7, 0.5, 0.3, 0.1], "C": [100, 50, 10, 1, 0
 
 
 class View(NamedTuple):
-    """多視角隨機搜尋找到的一個視角。
+    """多視角隨機搜尋找到的一個 View。
 
-    columns 是幾個延遲欄位的組合;rho 是用它做 Simplex 時,預測與實際的相關係數。
+    columns 是幾個延遲欄位的組合。Search 找到的 View,第一欄都是 TARGET 當天那一欄。
+    rho 是用它做 Simplex、預測 TARGET 在 Horizon 天後的值時,預測與實際的相關係數。
     """
 
     rho: float
@@ -55,15 +62,20 @@ class ModelSettings(NamedTuple):
     l1_ratio: float
 
 
-def target_embedding_dimension(data: pd.DataFrame, validation_days: int) -> int:
-    """回傳 TARGET 的最佳嵌入維度:驗證區間上 Simplex 預測 rho 最高的那一維。"""
-    result = EmbedDimension(
-        dataFrame=data,
-        columns=TARGET,
-        showPlot=False,
-        **_validation_window(len(data), validation_days),
-    )
-    return int(result["E"][result["rho"] == result["rho"].max()].iloc[0])
+def target_embedding_dimension(
+    data: pd.DataFrame, horizon: int, max_dimension: int
+) -> int:
+    """回傳 TARGET 的嵌入維度,從 2 試到 max_dimension。
+
+    每一維以 Simplex 預測 TARGET 在 Horizon 天後的值,取 RMSE 最小的那一維;
+    RMSE 相同時取較小的維度。這個維度就是 View 的欄位數。
+    從 2 起試,View 除了 TARGET 當天那一欄,才至少有一欄是抽出來的。
+    """
+    rmse = {
+        e: _simplex_scores(data, TARGET, TARGET, horizon, E=e)["RMSE"]
+        for e in range(2, max_dimension + 1)
+    }
+    return min(rmse, key=rmse.get)
 
 
 def select_features(
@@ -82,7 +94,7 @@ def select_features(
 
     selected = []
     for feature in data.columns[1:]:
-        if feature == TARGET:
+        if feature in (TARGET, LAGGED_DIRECTION):
             continue
         column = f"{TARGET}:{feature}"
         by_dimension = {
@@ -109,51 +121,65 @@ def select_features(
     return selected
 
 
-def embed(data: pd.DataFrame, features: tuple[str, ...], max_lag: int) -> pd.DataFrame:
+def embed(
+    data: pd.DataFrame,
+    features: tuple[str, ...],
+    max_lag: int,
+    target_dimension: int,
+) -> pd.DataFrame:
     """把特徵與 TARGET 展開成延遲欄位,丟掉延遲不足的開頭幾列。
 
-    回傳的表第一欄是時間欄,其餘欄名形如 `close(t-0)`、`close(t-1)`。
+    特徵與 TARGET 都展開成 max_lag 欄。View 除了 TARGET 當天那一欄,
+    還要 target_dimension - 1 個其餘的延遲欄位。其餘的延遲欄位不夠時,
+    TARGET 再往前多展開幾欄,補到剛好夠為止。
+
+    回傳的表第一欄是時間欄,最後一欄是 LAGGED_DIRECTION,
+    其餘欄名形如 `close(t-0)`、`close(t-1)`。
     """
-    embedded = Embed(
-        dataFrame=data, E=max_lag, tau=-1, columns=" ".join([*features, TARGET])
-    )
+    other_count = max_lag * (len(features) + 1) - 1
+    target_lags = max_lag + max(0, target_dimension - 1 - other_count)
+    parts = [Embed(dataFrame=data, E=target_lags, tau=-1, columns=TARGET)]
+    if features:
+        parts.insert(
+            0, Embed(dataFrame=data, E=max_lag, tau=-1, columns=" ".join(features))
+        )
+    embedded = pd.concat(parts, axis=1)
     embedded.insert(0, TIME, data[TIME])
+    embedded[LAGGED_DIRECTION] = data[LAGGED_DIRECTION]
     return embedded.dropna().reset_index(drop=True)
 
 
 def random_views(
     embedded: pd.DataFrame,
     target_dimension: int,
-    validation_days: int,
+    horizon: int,
     trials: int,
     top: int,
 ) -> tuple[View, ...]:
-    """隨機抽 trials 次延遲欄位的組合,回傳 rho 最高的 top 個。
+    """隨機抽 trials 個 View,回傳 rho 最高的 top 個。
 
-    每個組合用 Simplex 預測 TARGET 當天的值來算 rho。
-    組合的欄位數等於 TARGET 的嵌入維度。抽到重複的組合會重複出現在結果裡。
+    每個 View 有 target_dimension 欄:TARGET 當天那一欄,
+    加上從其餘延遲欄位不放回地抽出的 target_dimension - 1 欄。
+    rho 是用這個 View 做 Simplex、預測 TARGET 在 Horizon 天後的值時,
+    預測與實際的相關係數。抽到重複的組合會重複出現在結果裡。
+
+    embedded 要由 embed 以同一個 target_dimension 展開。
+    embed 補過 TARGET 的延遲欄位時,其餘的延遲欄位剛好 target_dimension - 1 欄,
+    每個 View 都用上全部。
     """
     rng = np.random.RandomState(RANDOM_SEED)
-    candidates = np.array([c for c in embedded.columns[1:] if c != _TARGET_TODAY])
-    window = _validation_window(len(embedded), validation_days)
+    others = embedded.columns.drop([TIME, LAGGED_DIRECTION, _TARGET_TODAY]).to_numpy()
 
     views = []
     for _ in range(trials):
-        columns = candidates[
-            rng.choice(len(candidates), target_dimension, replace=False)
-        ]
-        result = Simplex(
-            dataFrame=embedded,
-            columns=" ".join(columns),
-            target=_TARGET_TODAY,
-            embedded=True,
-            showPlot=False,
-            **window,
-        )
-        rho = result["Observations"].corr(result["Predictions"])
-        views.append(View(float(rho), tuple(str(c) for c in columns)))
+        drawn = others[rng.choice(len(others), target_dimension - 1, replace=False)]
+        columns = (_TARGET_TODAY, *(str(c) for c in drawn))
+        rho = _simplex_scores(
+            embedded, " ".join(columns), _TARGET_TODAY, horizon, embedded=True
+        )["rho"]
+        views.append(View(float(rho), columns))
 
-    # stable:rho 相同的視角保留抽到的先後順序,結果才不受排序演算法影響
+    # stable:rho 相同的 View 保留抽到的先後順序,結果才不受排序演算法影響
     ranked = pd.Series([view.rho for view in views]).sort_values(
         ascending=False, kind="stable"
     )
@@ -206,19 +232,46 @@ def predict(
     return int(fitted.predict(today)[0])
 
 
-def _validation_window(n: int, validation_days: int) -> dict[str, str]:
-    """回傳 pyEDM 的 lib 與 pred 參數。
+def _simplex_scores(
+    data: pd.DataFrame, columns: str, target: str, horizon: int, **settings: object
+) -> dict[str, float]:
+    """以 Simplex 預測 target 在 Horizon 天後的值,回傳 pyEDM 的 rho、RMSE 與 MAE。
 
-    lib 是全部 n 列;pred 從第 n - validation_days - 1 列到第 n - 1 列(從 1 起算),
-    不含最後一列。
+    整段 Library 同時當作找鄰居的範圍與評分的範圍,找鄰居時排除前後 Horizon 天。
+    相隔不到 Horizon 天的兩天看的是重疊的未來,不排除的話,
+    Simplex 可以靠抄隔壁那一天的答案得到高分。
     """
-    return {"lib": f"1 {n}", "pred": f"{n - validation_days - 1} {n - 1}"}
+    # pyEDM 取實際值時看的是整張表,不只 lib 的範圍。
+    # 先切掉最後一列(要預測的那一天),評分才只用到 Library
+    library = data.iloc[:-1]
+    rows = f"1 {len(library)}"
+    result = Simplex(
+        dataFrame=library,
+        columns=columns,
+        target=target,
+        lib=rows,
+        pred=rows,
+        Tp=horizon,
+        exclusionRadius=horizon,
+        showPlot=False,
+        **settings,
+    )
+    return ComputeError(result["Observations"], result["Predictions"])
 
 
 def _weighted_distances(embedded: pd.DataFrame, views: tuple[View, ...]) -> np.ndarray:
-    """回傳列與列之間的距離矩陣:各視角的歐氏距離,以 rho 占比為權重加總。"""
-    rho = pd.Series([view.rho for view in views])
-    weights = rho / rho.sum()
+    """回傳列與列之間的距離矩陣:各 View 的歐氏距離,以 rho 占比為權重加總。
+
+    rho 不為正或算不出來的 View 沒有預測能力,權重記為 0。
+    沒有任何 View 的 rho 為正時,各 View 等權。
+    """
+    rho = np.array([view.rho for view in views], dtype=float)
+    # NaN 與任何數比較都是 False,所以算不出來的 rho 也記為 0
+    skill = np.where(rho > 0, rho, 0.0)
+    if skill.sum() > 0:
+        weights = skill / skill.sum()
+    else:
+        weights = np.full(len(views), 1 / len(views))
     distances = np.zeros((len(embedded), len(embedded)))
     for view, weight in zip(views, weights, strict=True):
         distances += squareform(
@@ -265,7 +318,7 @@ def _weighted_samples(
     """以離最後一列的距離加權每一列,回傳 logistic 模型 fit 用的特徵與答案。
 
     特徵只取當天的延遲欄位,TARGET 以外的欄位都乘上權重。
-    第 t 列的答案是 t + horizon 列的 TARGET,也就是第 t 天的 Direction。
+    第 t 列的答案是 t + horizon 列的 LAGGED_DIRECTION,也就是第 t 天的 Direction。
     最後 horizon + 1 列不放進來:最後 horizon 列的答案還沒揭曉,
     多丟的一列沿用論文程式的做法。
     """
@@ -277,9 +330,6 @@ def _weighted_samples(
     today = embedded.filter(like="(t-0)")
     weighted = today.multiply(weight, axis=0)
     weighted[_TARGET_TODAY] = today[_TARGET_TODAY]
-    # TARGET 正規化前是 0 或 1。Library 裡兩種值都有時,z-score 把 1 換成正值、
-    # 把 0 換成負值,所以正值就是 Direction 為 1。只有一種值時整欄是 0,
-    # 答案也只有一種,logistic 本來就 fit 不了
-    answer = (today[_TARGET_TODAY].shift(-horizon) > 0).astype(float)
+    answer = embedded[LAGGED_DIRECTION].shift(-horizon)
     kept = slice(None, -(horizon + 1))
     return weighted[kept], answer[kept]
