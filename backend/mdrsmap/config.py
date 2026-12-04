@@ -16,7 +16,7 @@ class Config:
     max_embedding_dimension: int = 10
     """目標與 CCM 特徵選擇的每個特徵,最多試到幾維的嵌入。
 
-    目標從 2 維起試,所以這個值至少要是 2。
+    兩者都從 2 維起試,所以這個值至少要是 2。
     """
 
     max_lag: int = 10

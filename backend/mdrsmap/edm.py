@@ -12,7 +12,7 @@ pyEDM 以空白分隔欄位名,所以欄位名不能含空白。
 """
 
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -39,6 +39,9 @@ LAGGED_DIRECTION = "lagged_direction"
 # 論文固定的亂數種子,用在多視角隨機搜尋。saga 每次 fit 也用同一個種子,
 # 同一天的模型才不會因為前面算過幾天而不同
 RANDOM_SEED = 87
+
+# CCM 檢定的 Library 長度每隔幾列取一點,照 R 示範程式
+_CCM_LIBRARY_STEP = 10
 
 _LOGISTIC_GRID = {"l1_ratio": [0.9, 0.7, 0.5, 0.3, 0.1], "C": [100, 50, 10, 1, 0.1]}
 
@@ -71,52 +74,53 @@ def target_embedding_dimension(
     RMSE 相同時取較小的維度。這個維度就是 View 的欄位數。
     從 2 起試,View 除了 TARGET 當天那一欄,才至少有一欄是抽出來的。
     """
-    rmse = {
-        e: _simplex_scores(data, TARGET, TARGET, horizon, E=e)["RMSE"]
-        for e in range(2, max_dimension + 1)
-    }
-    return min(rmse, key=rmse.get)
+    return _lowest_rmse_dimension(
+        lambda e: _simplex_scores(data, TARGET, TARGET, horizon, E=e)["RMSE"],
+        max_dimension,
+    )
 
 
-def select_features(
-    data: pd.DataFrame, target_dimension: int, max_dimension: int
-) -> list[str]:
-    """以 CCM 挑出與 TARGET 有因果關聯的特徵,順序與表的欄位順序相同。
+def select_features(data: pd.DataFrame, horizon: int, max_dimension: int) -> list[str]:
+    """以 CCM 挑出影響 TARGET 的特徵,順序與表的欄位順序相同。
 
-    每個特徵先挑 CCM 最後一點 rho 最高的嵌入維度。在那一維下,
-    rho 與 Library 長度必須有顯著的單調關係(雙尾的 Kendall tau 檢定),
-    而且最後一點的 rho 必須超過臨界值,這個特徵才入選。
+    方向是以 TARGET 的流形 cross-map 到特徵。
+    特徵影響 TARGET 的話,TARGET 的歷史會留下特徵的資訊。
+    這時 Library 越長,由 TARGET 猜特徵就猜得越準。
+    每個特徵先挑一個嵌入維度,在那一維下猜同一天的特徵值。
+    rho 的負值先截到 0,下面三個條件都符合,這個特徵才入選:
+
+    - rho 隨 Library 長度上升,也就是 Kendall tau 大於 0
+    - 這個上升是顯著的,也就是雙尾檢定的 p 值小於 0.05
+    - Library 用滿時的 rho 超過臨界值
+
+    找鄰居時排除前後 Horizon 天。相隔不到 Horizon 天的兩天,TARGET 的狀態幾乎相同。
+    變化慢的特徵只要抄前後幾天的值就猜得準,這與它是否影響 TARGET 無關。
     """
-    n = len(data)
-    t = stats.t.ppf(0.95, n - 1)
-    critical_rho = t / (n - 2 + t**2)
-    lib_sizes = f"{target_dimension + 10} {n - 10} 10"
+    library = data.iloc[:-1]
+    n = len(library)
+    # n 對資料算出的相關係數,在單尾 5% 顯著水準下的臨界值
+    t = stats.t.ppf(0.95, n - 2)
+    critical_rho = t / np.sqrt(n - 2 + t**2)
 
     selected = []
-    for feature in data.columns[1:]:
+    for feature in library.columns[1:]:
         if feature in (TARGET, LAGGED_DIRECTION):
             continue
-        column = f"{TARGET}:{feature}"
-        by_dimension = {
-            e: CCM(
-                dataFrame=data,
-                E=e,
-                columns=feature,
-                target=TARGET,
-                libSizes=lib_sizes,
-                random=False,
-                showPlot=False,
-            )
-            for e in range(1, max_dimension + 1)
-        }
-        best = pd.Series(
-            {e: result[column].iloc[-1] for e, result in by_dimension.items()}
-        ).idxmax()
-        ccm = by_dimension[best]
-        # 負的 rho 視為沒有關聯,檢定前先截到 0
-        rho = ccm[column].clip(lower=0)
-        p_value = stats.kendalltau(ccm["LibSize"], rho).pvalue
-        if p_value < 0.05 and rho.iloc[-1] > critical_rho:
+        dimension = _cross_map_dimension(library, feature, horizon, max_dimension)
+        ccm = _cross_map(
+            library,
+            feature,
+            horizon,
+            dimension,
+            time_offset=0,
+            library_sizes=_ccm_library_sizes(n, dimension, horizon),
+        )
+        # 負的 rho 視為沒有關聯
+        rho = ccm["rho"].clip(lower=0)
+        trend = stats.kendalltau(ccm["LibSize"], rho)
+        # rho 全為 0 時 tau 是 NaN,與任何數比較都是 False,所以不入選
+        rising = trend.statistic > 0 and trend.pvalue < 0.05
+        if rising and rho.iloc[-1] > critical_rho:
             selected.append(feature)
     return selected
 
@@ -257,6 +261,93 @@ def _simplex_scores(
         **settings,
     )
     return ComputeError(result["Observations"], result["Predictions"])
+
+
+def _cross_map(
+    library: pd.DataFrame,
+    feature: str,
+    horizon: int,
+    dimension: int,
+    *,
+    time_offset: int,
+    library_sizes: list[int],
+) -> pd.DataFrame:
+    """以 TARGET 的流形 cross-map 到 feature,回傳每個 Library 長度一列的結果。
+
+    結果含 LibSize、rho 與 RMSE。time_offset 就是 pyEDM 的 Tp:
+    0 是猜同一天的 feature,-1 是猜前一天的。
+
+    - 每個長度取 library 開頭、延遲湊得齊的那麼多列,當作找鄰居的範圍
+    - library 的每一列都拿來預測與評分
+    - 找鄰居時排除前後 Horizon 天
+    """
+    result = CCM(
+        dataFrame=library,
+        columns=TARGET,
+        target=feature,
+        E=dimension,
+        Tp=time_offset,
+        exclusionRadius=horizon,
+        # 明列每個長度。只寫三個數時 pyEDM 可能把它讀成「起點 終點 間隔」,那樣不含終點
+        libSizes=" ".join(str(size) for size in library_sizes),
+        random=False,
+        includeData=True,
+        showPlot=False,
+    )
+    # pyEDM 兩個方向都算:PredictStats1 是以 columns 的流形預測 target 的那一個
+    return result["PredictStats1"]
+
+
+def _cross_map_dimension(
+    library: pd.DataFrame, feature: str, horizon: int, max_dimension: int
+) -> int:
+    """回傳 feature 做 CCM 用的嵌入維度。
+
+    每一維都以 TARGET 的流形往回猜 feature 前一天的值,Library 用滿。
+    """
+
+    def hindcast_rmse(dimension: int) -> float:
+        result = _cross_map(
+            library,
+            feature,
+            horizon,
+            dimension,
+            time_offset=-1,
+            library_sizes=[_full_library(len(library), dimension)],
+        )
+        return result["RMSE"].iloc[0]
+
+    return _lowest_rmse_dimension(hindcast_rmse, max_dimension)
+
+
+def _lowest_rmse_dimension(rmse_at: Callable[[int], float], max_dimension: int) -> int:
+    """從 2 試到 max_dimension,回傳 RMSE 最小的嵌入維度。
+
+    RMSE 相同時取較小的維度。
+    """
+    rmse = {e: rmse_at(e) for e in range(2, max_dimension + 1)}
+    return min(rmse, key=rmse.get)
+
+
+def _full_library(rows: int, dimension: int) -> int:
+    """嵌入成 dimension 維後,Library 用滿時的長度。
+
+    開頭 dimension - 1 列湊不齊延遲,不能當鄰居。
+    pyEDM 在 Tp 為 -1 時收到更長的長度會報錯。
+    """
+    return rows - (dimension - 1)
+
+
+def _ccm_library_sizes(rows: int, dimension: int, horizon: int) -> list[int]:
+    """CCM 檢定用的 Library 長度,由短到長,最後一點是用滿的長度。
+
+    照 R 每隔 _CCM_LIBRARY_STEP 列取一點。太短的長度不列入:
+    Library 裡的每一列排除自己與前後 Horizon 天之後,還要剩 dimension + 1 個鄰居。
+    """
+    full = _full_library(rows, dimension)
+    shortest = dimension + 2 * horizon + 2
+    sizes = [*range(_CCM_LIBRARY_STEP, full, _CCM_LIBRARY_STEP), full]
+    return [size for size in sizes if size >= shortest]
 
 
 def _weighted_distances(embedded: pd.DataFrame, views: tuple[View, ...]) -> np.ndarray:
