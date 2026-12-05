@@ -155,7 +155,7 @@ done
 
 ### Algorithm regression test
 
-`tests/mdrsmap/` 的回歸測試以論文的 2330 資料與預設設定(Horizon 10、起點 2023-07-01)跑一次完整的 Search,驗證逐日預測和存好的標準答案 `tests/mdrsmap/data/2330_directions.csv` 相同。它標成 `slow`:在 Apple Silicon 上模擬 amd64 要跑好幾分鐘,本機可以用 `-m "not slow"` 略過,CI 每次都跑。
+`tests/mdrsmap/` 的回歸測試以論文的 2330 資料與預設設定(Horizon 10、起點 2023-07-01)跑一次完整的 Search,驗證逐日預測和存好的標準答案 `tests/mdrsmap/data/2330_directions.csv` 相同。它標成 `slow`:在 Apple Silicon 上模擬 amd64 要跑約 15 分鐘,本機可以用 `-m "not slow"` 略過,CI 每次都跑。
 
 標準答案只在刻意改變演算法時重新產生:在 dev stage 容器裡以 `tests/mdrsmap/conftest.py` 的 `load_paper_features()` 讀出同一份資料、跑 `mdrsmap.search`,把逐日的 Direction 寫回那個 csv,並在 PR 寫明 Backtest 準確率改變了多少。結果只在同一個平台上可重現(pyEDM 的鄰居搜尋遇到距離平手時,順序取決於平台),所以一定要在容器裡產生。
 

@@ -43,7 +43,7 @@ Horizon 可以選 5、10 或 20 個交易日,預設為 10。例如 Horizon 為 1
 
 兩個埠只發佈到本機(`127.0.0.1`),同一個網路上的其他機器連不到。埠已經被占用時,在 `.env` 加上 `FRONTEND_PORT=3001` 或 `PORT=8001` 換成別的埠。
 
-第一次執行一支股票要做 Search,需要幾分鐘;之後再執行同一支股票只補算新增的交易日。怎麼執行、怎麼讀結果、什麼時候該重新搜尋,見 [docs/usage.md](docs/usage.md)。
+第一次執行一支股票要做 Search,約 15 分鐘;之後再執行同一支股票只補算新增的交易日。怎麼執行、每種情況要多久(含量測的條件)、怎麼讀結果、什麼時候該重新搜尋,見 [docs/usage.md](docs/usage.md)。
 
 停止服務用 `docker compose down`,算過的結果會保留。算好的結果存在 Docker 的 named volume `<資料夾名稱>_data` 裡,上例是 `mdrsmap-classifier_data`。compose 以資料夾名稱區分不同的安裝,所以重新啟動與升級都要在同一個資料夾執行。要連資料一起刪除,用 `docker compose down --volumes`。
 
@@ -63,7 +63,13 @@ Horizon 可以選 5、10 或 20 個交易日,預設為 10。例如 Horizon 為 1
    docker compose up -d
    ```
 
-資料庫留在原本的 volume 裡,升級前算過的結果升級後仍然查得到。新版本若改了資料表的結構,後端啟動時會自動套用。新版本若改了特徵或演算法,已存的參數仍是舊版本找到的,要不要重新搜尋見 [docs/usage.md](docs/usage.md#when-to-re-search)。
+資料庫留在原本的 volume 裡,升級前算過的結果升級後仍然查得到,從 v0.1.0 升級時例外(見下一段)。新版本若改了資料表的結構,後端啟動時會自動套用。新版本若改了特徵或演算法,已存的參數仍是舊版本找到的,要不要重新搜尋見 [docs/usage.md](docs/usage.md#when-to-re-search)。
+
+**從 v0.1.0 升級會清掉已存的結果。** v0.1.0 之後的版本把演算法改成以發表的 MDR S-map 為準(見 [Relation to the Thesis](#relation-to-the-thesis)),v0.1.0 存下的參數是舊演算法找到的,沿用只會算出沒有意義的結果。所以升級後後端第一次啟動時,會刪掉所有已存的 Search 與逐日預測:
+
+- 結果頁與「執行過的股票」是空的,直到那支股票再執行一次。
+- 每支股票的下一次執行都會重新做 Search,和第一次執行一樣久。Backtest 從新的起點開始,計分天數從頭累積。
+- 已抓回來的每日資料留著,重新做 Search 時只抓最後一個存下的交易日之後的日子。
 
 `VERSION` 留空時拉的是 `latest`,也就是最近一次發佈的版本。這樣升級只需要第 2、3 步,但每次 `docker compose pull` 都可能換到新版本,所以建議填固定的版本。
 
@@ -119,7 +125,7 @@ FINMIND_TOKEN=<你的 token>
 ## Known Limitations
 
 - **後端的 image 只有 amd64**:pyEDM 1.15.4 在 PyPI 上沒有 arm64 的 Linux 版本。Apple Silicon 的 Mac 上,Docker Desktop 會自動模擬 amd64 來跑後端,但 Search 比原生慢。arm64 的 Linux 主機要先讓 Docker 能模擬 amd64(安裝 QEMU 的 binfmt 支援)。前端的 image 有 amd64 與 arm64 兩種。
-- **一次只跑一個工作**:其餘依發起的順序排隊。第一次執行一支股票要做 Search,需要幾分鐘。
+- **一次只跑一個工作**:其餘依發起的順序排隊。第一次執行一支股票要做 Search,約 15 分鐘,這段期間其他工作都在等。
 - **只能手動執行**:沒有排程。要更新到最新的交易日,就再執行一次。
 - **資料晚上才齊**:依 FinMind 的文件,當天的籌碼資料約 21:00 才公布完(沒有實測)。在那之前執行,結果以前一個交易日為準;當天稍後再執行,仍會拿到同一份結果。細節見 [docs/usage.md](docs/usage.md#data-publication-time)。
 - **參數不會自動更新**:同一支股票一直沿用同一組參數,直到你要求重新搜尋。
