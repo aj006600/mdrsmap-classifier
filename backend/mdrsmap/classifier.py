@@ -7,6 +7,7 @@
 
 from dataclasses import dataclass
 from datetime import date
+from itertools import product
 
 import pandas as pd
 
@@ -29,7 +30,10 @@ class Params:
     """
     max_lag: int
     features: tuple[str, ...]
-    """CCM 選出的特徵,順序就是模型輸入欄位的順序。"""
+    """CCM 選出的特徵。
+
+    View 從它們與目標的延遲欄位裡抽出,logistic 的輸入則不限於它們。
+    """
     views: tuple[edm.View, ...]
     model: edm.ModelSettings
 
@@ -85,7 +89,17 @@ def search(
         features=selected,
         views=views,
         model=edm.select_model(
-            embedded, views, config.thetas, horizon, config.validation_days
+            data,
+            embedded,
+            views,
+            horizon,
+            config.validation_days,
+            candidates=[
+                edm.ModelSettings(theta=theta, penalty=penalty, l1_ratio=l1_ratio)
+                for theta, penalty, l1_ratio in product(
+                    config.thetas, config.penalties, config.l1_ratios
+                )
+            ],
         ),
     )
     return params, _directions(table, params, first)
@@ -135,7 +149,7 @@ def _directions(table: pd.DataFrame, params: Params, first: int) -> pd.Series:
 def _predict_day(table: pd.DataFrame, day: int, params: Params) -> int:
     data = _library_with(table, day, params.library_length)
     embedded = edm.embed(data, params.features, params.max_lag, params.target_dimension)
-    return edm.predict(embedded, params.views, params.model, params.horizon)
+    return edm.predict(data, embedded, params.views, params.model, params.horizon)
 
 
 def _library_with(table: pd.DataFrame, day: int, length: int) -> pd.DataFrame:

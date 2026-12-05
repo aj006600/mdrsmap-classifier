@@ -11,9 +11,7 @@
 pyEDM 以空白分隔欄位名,所以欄位名不能含空白。
 """
 
-import warnings
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from typing import NamedTuple
 
 import numpy as np
@@ -21,9 +19,8 @@ import pandas as pd
 from pyEDM import CCM, ComputeError, Embed, Simplex
 from scipy import stats
 from scipy.spatial.distance import pdist, squareform
-from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GridSearchCV, PredefinedSplit
+from sklearn.metrics import log_loss
 
 TIME = "Time"
 
@@ -43,7 +40,10 @@ RANDOM_SEED = 87
 # CCM 檢定的 Library 長度每隔幾列取一點,照 R 示範程式
 _CCM_LIBRARY_STEP = 10
 
-_LOGISTIC_GRID = {"l1_ratio": [0.9, 0.7, 0.5, 0.3, 0.1], "C": [100, 50, 10, 1, 0.1]}
+# saga 的迭代次數上限。sklearn 預設的 100 次在論文資料上常常不收斂。
+# theta 大時權重集中在少數幾列,有少數候選組合即使上限再調高也不收斂。
+# 所以上限不再往上調:這些組合的警告照常顯示,選出的那一組則要收斂
+_MAX_ITER = 5000
 
 
 class View(NamedTuple):
@@ -58,10 +58,13 @@ class View(NamedTuple):
 
 
 class ModelSettings(NamedTuple):
-    """S-map 加權用的 theta,以及彈性網路 logistic 的 C 與 l1_ratio。"""
+    """S-map 權重的 theta,以及彈性網路 logistic 的罰則強度與 L1 比例。
+
+    penalty 以 glmnet 的 lambda 表示,fit 時才換算成 sklearn 的 C。
+    """
 
     theta: float
-    c: float
+    penalty: float
     l1_ratio: float
 
 
@@ -191,49 +194,67 @@ def random_views(
 
 
 def select_model(
+    data: pd.DataFrame,
     embedded: pd.DataFrame,
     views: tuple[View, ...],
-    thetas: tuple[float, ...],
     horizon: int,
     validation_days: int,
+    candidates: Iterable[ModelSettings],
 ) -> ModelSettings:
-    """對每個 theta 以 grid search 挑 logistic 的參數,回傳驗證區間準確率最高的組合。
+    """回傳 candidates 裡驗證區間 log-loss 最小的組合。
 
-    準確率相同時取先試到的。
+    驗證區間是 Library 最後 validation_days 個答案已揭曉的交易日。
+    每個組合都以逐日預測的方式預測驗證區間的每一天:以那一天為中心加權,
+    只用答案在那一天已揭曉的列 fit,算出 Direction 為 1 的機率。
+
+    - log-loss 相同時取 candidates 裡排在前面的
+    - 每一天 fit 出的係數都是 0 的組合不列入,它只會預測加權後的整體比例。這點照 R
+    - 每個組合都是這樣時,全部列入
+
+    embedded 要由 embed 從同一個 data 展開。
     """
+    x, y = _model_rows(data, embedded, horizon)
+    # 最後一列是 Search 起點那一天。包含它在內的最後 horizon 列,答案在那一天都還沒揭曉
+    last_revealed = len(embedded) - 1 - horizon
+    days = range(last_revealed - validation_days + 1, last_revealed + 1)
     distances = _weighted_distances(embedded, views)
-    best: tuple[float, ModelSettings] | None = None
-    for theta in thetas:
-        x, y = _weighted_samples(embedded, distances, theta, horizon)
-        split = PredefinedSplit(
-            [-1] * (len(x) - validation_days) + [0] * validation_days
+
+    losses: dict[ModelSettings, float] = {}
+    intercept_only: set[ModelSettings] = set()
+    for model in candidates:
+        probabilities = []
+        all_zero = True
+        for day in days:
+            fitted = _fit_around(x, y, distances[day], day, horizon, model)
+            probabilities.append(fitted.predict_proba(x[[day]])[0, 1])
+            all_zero = all_zero and not fitted.coef_.any()
+        losses[model] = log_loss(
+            y[days.start : days.stop], probabilities, labels=[0, 1]
         )
-        grid = GridSearchCV(_logistic(), _LOGISTIC_GRID, cv=split, scoring="accuracy")
-        with _known_sklearn_warnings_ignored():
-            grid.fit(x, y)
-        if best is None or grid.best_score_ > best[0]:
-            chosen = grid.best_params_
-            best = (
-                grid.best_score_,
-                ModelSettings(theta, chosen["C"], chosen["l1_ratio"]),
-            )
-    return best[1]
+        if all_zero:
+            intercept_only.add(model)
+
+    kept = {m: loss for m, loss in losses.items() if m not in intercept_only} or losses
+    # dict 保留試的順序,min 在分數相同時回傳最先出現的那一個
+    return min(kept, key=kept.__getitem__)
 
 
 def predict(
+    data: pd.DataFrame,
     embedded: pd.DataFrame,
     views: tuple[View, ...],
     model: ModelSettings,
     horizon: int,
 ) -> int:
-    """以 S-map 加權 fit logistic 模型,回傳最後一列那一天的 Direction。"""
-    distances = _weighted_distances(embedded, views)
-    x, y = _weighted_samples(embedded, distances, model.theta, horizon)
-    with _known_sklearn_warnings_ignored():
-        fitted = _logistic(C=model.c, l1_ratio=model.l1_ratio).fit(x, y)
-    # 預測那一天離自己的距離是 0、權重是 1,所以直接用未加權的值
-    today = embedded.filter(like="(t-0)").iloc[[-1]]
-    return int(fitted.predict(today)[0])
+    """以最後一列為中心加權 fit logistic 模型,回傳最後一列那一天的 Direction。
+
+    embedded 要由 embed 從同一個 data 展開。
+    """
+    x, y = _model_rows(data, embedded, horizon)
+    today = len(embedded) - 1
+    distances = _weighted_distances(embedded, views)[today]
+    fitted = _fit_around(x, y, distances, today, horizon, model)
+    return int(fitted.predict(x[[today]])[0])
 
 
 def _simplex_scores(
@@ -371,56 +392,49 @@ def _weighted_distances(embedded: pd.DataFrame, views: tuple[View, ...]) -> np.n
     return distances
 
 
-def _logistic(**params: float) -> LogisticRegression:
-    return LogisticRegression(
-        class_weight="balanced",
-        penalty="elasticnet",
-        solver="saga",
-        fit_intercept=True,
-        intercept_scaling=0.1,
-        random_state=RANDOM_SEED,
-        **params,
-    )
+def _model_rows(
+    data: pd.DataFrame, embedded: pd.DataFrame, horizon: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """回傳 embedded 每一列的 logistic 輸入與答案。
 
-
-@contextmanager
-def _known_sklearn_warnings_ignored() -> Iterator[None]:
-    """忽略論文的模型設定下,sklearn 每次 fit 都可能發出的兩種警告。
-
-    - `penalty` 的寫法從 sklearn 1.8 起不建議使用;版本已刻意鎖在移除它之前
-    - saga 在預設的迭代次數內不一定收斂;迭代次數是論文的設定,改了結果就不同
-
-    sklearn 內部會重置「同一個警告只顯示一次」的紀錄,不忽略的話每次 fit 都會印一次。
+    輸入是那一列全部特徵的當期值加上 TARGET,不限 CCM 選出的特徵:
+    CCM 只決定 View 與距離。第 t 列的答案是第 t + horizon 列的 LAGGED_DIRECTION,
+    也就是第 t 天的 Direction。最後 horizon 列的答案還沒揭曉,記為缺值。
     """
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore", message="'penalty' was deprecated", category=FutureWarning
-        )
-        warnings.filterwarnings("ignore", category=ConvergenceWarning)
-        yield
+    # embed 丟掉的是開頭延遲湊不齊的列,所以以時間欄對齊
+    rows = data[data[TIME].isin(embedded[TIME])]
+    x = rows.drop(columns=[TIME, LAGGED_DIRECTION]).to_numpy()
+    y = rows[LAGGED_DIRECTION].shift(-horizon).to_numpy()
+    return x, y
 
 
-def _weighted_samples(
-    embedded: pd.DataFrame,
+def _fit_around(
+    x: np.ndarray,
+    y: np.ndarray,
     distances: np.ndarray,
-    theta: float,
+    center: int,
     horizon: int,
-) -> tuple[pd.DataFrame, pd.Series]:
-    """以離最後一列的距離加權每一列,回傳 logistic 模型 fit 用的特徵與答案。
+    model: ModelSettings,
+) -> LogisticRegression:
+    """以第 center 列為中心加權,fit 彈性網路 logistic。
 
-    特徵只取當天的延遲欄位,TARGET 以外的欄位都乘上權重。
-    第 t 列的答案是 t + horizon 列的 LAGGED_DIRECTION,也就是第 t 天的 Direction。
-    最後 horizon + 1 列不放進來:最後 horizon 列的答案還沒揭曉,
-    多丟的一列沿用論文程式的做法。
+    只用答案在第 center 列那一天已揭曉的列,也就是第 0 到第 center - horizon 列。
+    distances 是每一列到中心的多視角距離。各列的權重是 exp(-theta · d / d̄),
+    d̄ 是進 fit 那些列的距離平均。權重正規化成平均為 1,經由樣本權重進入
+    加權對數概似;輸入與答案都不縮放。
     """
-    last = len(embedded) - 1
-    to_last = distances[last]
-    scale = np.mean(np.delete(to_last, last))
-    weight = np.sqrt(np.exp(-theta * to_last / scale))
-
-    today = embedded.filter(like="(t-0)")
-    weighted = today.multiply(weight, axis=0)
-    weighted[_TARGET_TODAY] = today[_TARGET_TODAY]
-    answer = embedded[LAGGED_DIRECTION].shift(-horizon)
-    kept = slice(None, -(horizon + 1))
-    return weighted[kept], answer[kept]
+    revealed = slice(0, center - horizon + 1)
+    d = distances[revealed]
+    weights = np.exp(-model.theta * d / d.mean())
+    logistic = LogisticRegression(
+        # 權重平均為 1 時,sklearn 的目標函數除以 C 與列數的乘積,
+        # 就是 glmnet 以 lambda 表示罰則的那一個
+        C=1 / (len(d) * model.penalty),
+        l1_ratio=model.l1_ratio,
+        solver="saga",
+        max_iter=_MAX_ITER,
+        random_state=RANDOM_SEED,
+    )
+    return logistic.fit(
+        x[revealed], y[revealed], sample_weight=weights / weights.mean()
+    )

@@ -6,6 +6,7 @@
 """
 
 import multiprocessing
+import warnings
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.exceptions import ConvergenceWarning
 
 from mdrsmap import Config, Params, forecast, search
 from mdrsmap.edm import TARGET, ModelSettings, View
@@ -26,7 +28,9 @@ FAST = Config(
     top_views=5,
     max_embedding_dimension=3,
     max_lag=3,
-    thetas=(1, 4),
+    thetas=(0, 2),
+    penalties=(0.01, 0.1),
+    l1_ratios=(0.9, 0.1),
     validation_days=20,
     random_search_trials=20,
 )
@@ -71,18 +75,16 @@ def ccm_params(fast_features):
     return params
 
 
-@pytest.fixture
-def previous_day_rule():
-    """Direction 只看 x 當天與前一天是否同號的資料,以及讀得出這條規則的 Params。
+def _horizon_one_rule(rule):
+    """造一份 Horizon 為 1、Direction 依 rule 由 x 決定的資料。
 
-    回傳特徵表、Params 與每一天的 Direction。模型的輸入只有當天的值,
-    前一天的 x 只經由 View 決定哪些列與預測日相似。theta 夠大時,模型幾乎只看
-    前一天的 x 與預測日相同的那些列,在那些列裡 Direction 完全由當天的 x 決定。
-    所以延遲欄位取自真正的前一天時,每一天的預測都等於它的 Direction。
+    回傳特徵表、以前一天的 x 當 View 的 Params,與每一天的 Direction。
+    x 每天隨機取 -1 或 1。模型的輸入只有當天的值,前一天的 x 只經由 View
+    決定哪些列與預測日相似。
     """
     days = pd.bdate_range("2022-01-03", periods=240)
     x = pd.Series(np.random.default_rng(0).choice([-1.0, 1.0], size=len(days)), days)
-    direction = (x == x.shift(1)).astype(int)
+    direction = rule(x).astype(int)
     # Horizon 為 1 時,Direction 是隔天的收盤價是否不低於當天
     close = 1000 + (2 * direction - 1).cumsum().shift(1, fill_value=0)
     params = Params(
@@ -92,9 +94,29 @@ def previous_day_rule():
         max_lag=2,
         features=("x",),
         views=(View(rho=1.0, columns=("x(t-1)",)),),
-        model=ModelSettings(theta=8.0, c=1.0, l1_ratio=0.5),
+        model=ModelSettings(theta=8.0, penalty=0.01, l1_ratio=0.5),
     )
     return pd.DataFrame({"close": close, "x": x}), params, direction
+
+
+@pytest.fixture
+def previous_day_rule():
+    """Direction 是 x 當天與前一天是否同號。
+
+    theta 夠大時,模型幾乎只看前一天的 x 與預測日相同的那些列,
+    在那些列裡 Direction 完全由當天的 x 決定。
+    所以延遲欄位取自真正的前一天時,每一天的預測都等於它的 Direction。
+    """
+    return _horizon_one_rule(lambda x: x == x.shift(1))
+
+
+@pytest.fixture
+def previous_day_state():
+    """Direction 只看前一天的 x 是否為 1,當天的輸入裡沒有它的資訊。
+
+    與預測日相似的列,也就是前一天的 x 與預測日相同的列,Direction 全部相同。
+    """
+    return _horizon_one_rule(lambda x: x.shift(1) == 1)
 
 
 @pytest.mark.slow
@@ -104,6 +126,16 @@ def test_search_directions_match_golden(paper_search):
     assert dict(
         zip(directions.index.strftime("%Y-%m-%d"), directions, strict=True)
     ) == dict(zip(golden["date"], golden["direction"], strict=True))
+
+
+@pytest.mark.slow
+def test_daily_fits_converge_on_paper_data(paper_features, paper_search):
+    # Search 挑參數時,少數候選組合的 fit 可能不收斂,它們的警告照常顯示。
+    # Forecast 與 Backtest 用的是選出的那一組,它每一天的 fit 都要收斂
+    params, _ = paper_search
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
+        forecast(paper_features, params, since=params.start)
 
 
 def test_forecast_with_saved_params_matches_one_search_run(fast_features, fast_search):
@@ -176,6 +208,26 @@ def test_target_embedding_dimension_stays_between_two_and_configured_maximum(
     )
 
 
+def test_search_picks_model_settings_among_the_configured_candidates(fast_search):
+    params, _ = fast_search
+    assert params.model.theta in FAST.thetas
+    assert params.model.penalty in FAST.penalties
+    assert params.model.l1_ratio in FAST.l1_ratios
+
+
+def test_directions_do_not_depend_on_the_views_when_theta_is_zero(fast_features):
+    # theta 為 0 時所有列等權,View 算出的距離不起作用。
+    # 保留的 View 個數不同,距離就不同
+    plain = replace(FAST, thetas=(0,))
+    _, many = search(
+        fast_features, PAPER_HORIZON, PAPER_START, replace(plain, top_views=5)
+    )
+    _, one = search(
+        fast_features, PAPER_HORIZON, PAPER_START, replace(plain, top_views=1)
+    )
+    pd.testing.assert_series_equal(one, many)
+
+
 def test_search_predicts_when_views_need_more_columns_than_the_lags_offer():
     # 收盤價是隨機漫步,在這組設定下 CCM 不會選進任何特徵。
     # max_lag 為 1 時,除了目標當天那一欄沒有其餘的延遲欄位,而 View 至少要 2 欄
@@ -235,6 +287,19 @@ def test_search_writes_nothing_to_stdout(fast_features, capfd):
 def test_forecast_takes_lags_from_the_days_right_before_each_day(previous_day_rule):
     features, params, direction = previous_day_rule
     directions = forecast(features, params, since=params.start)
+    assert directions.tolist() == direction[directions.index].tolist()
+
+
+def test_forecast_follows_the_direction_of_days_in_a_similar_state(
+    previous_day_state,
+):
+    # 輸入讀不出 Direction,只有權重分得出哪些列與預測日相似。
+    # 權重真的進入 logistic 時,模型學到的是相似那些列的 Direction 比例;
+    # 只把遠處列的輸入縮小的話,模型仍以整體的 Direction 比例為準
+    features, params, direction = previous_day_state
+
+    directions = forecast(features, params, since=params.start)
+
     assert directions.tolist() == direction[directions.index].tolist()
 
 

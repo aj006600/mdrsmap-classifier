@@ -5,7 +5,7 @@
 
 - search:做 Search,並從起點逐日預測到特徵表的最後一天
 - forecast:沿用 search 回傳的 Params,從指定的日子逐日預測到特徵表的最後一天
-- Config:演算法的設定值,預設為論文的值
+- Config:演算法的設定值,預設取自論文與 R 示範程式
 
 Params 是 search 回傳、forecast 接收的參數,呼叫端只負責保存它,不必自己建立。
 """
