@@ -131,6 +131,8 @@ FINMIND_TOKEN=<你的 token>
 
 這個專案源自作者碩士論文的研究程式,但演算法不以論文程式為準:規格是 MDR S-map 原作者發表時附的 R 示範程式,只把最後的迴歸換成 logistic 來預測 Direction。步驟依序是目標嵌入維度、CCM 特徵選擇、多視角隨機搜尋、S-map 加權距離與彈性網路 logistic,亂數種子固定。EDM 的步驟跑在 Direction 背後的連續量 Forward Return 上,目標是當天收盤後剛揭曉的那一筆;每個 View 都含它,並依預測那一天 Forward Return 的能力排名。只有最後的 logistic 預測 Direction。
 
+logistic 的輸入是全部特徵的當期值加上那一筆 Forward Return,CCM 只決定 View 與距離。與預測日越相似的日子權重越大:權重隨兩天的多視角距離指數遞減,遞減的速度由 theta 決定,並經由加權對數概似進入 logistic。theta 為 0 時所有日子等權,就是一般的 logistic,所以相似度加權沒有幫助時模型也選得到它。theta 與彈性網路的罰則用與逐日預測相同的方式挑:對 Library 最後 60 個答案已揭曉的交易日逐日預測,每一天只用那一天已揭曉的答案建模,取預測機率的 log-loss 最小的組合。
+
 判斷的優先序是「正確 > 貼近 R > 貼近論文程式」。刻意與 R 不同的地方、因為是逐日預測而比 R 多做的事,以及各自的理由,見 [docs/adr/0002-follow-published-mdr-smap.md](docs/adr/0002-follow-published-mdr-smap.md)。其中一件是 Library 為滑動視窗:預測某一天時,用那一天之前固定數量的連續交易日,延遲欄位取得到真正的前幾天,最近答案已揭曉的交易日也會被用來建模。
 
 所以服務的演算法與論文程式不同,特徵也改用 FinMind 的公開資料(見 [Features](#features)),論文的準確率不代表服務的準確率。想知道模型在某支股票上準不準,看那支股票的 Backtest。回歸測試以論文的 2330 資料跑一次完整的 Search,確認逐日預測與存好的標準答案相同,重構時改壞演算法會立刻被發現。

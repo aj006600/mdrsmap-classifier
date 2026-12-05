@@ -47,7 +47,7 @@ make local-down  # 停止並清理:container、network,以及不會再用到的�
 - 背景程序沒寫下結果就結束(例如記憶體不足被系統終止)時,工作標為失敗
 - 做 Search 時,起點設在最新交易日往前 100 個交易日。最新交易日是最近一個資料齊全的交易日,資料還沒公布完的交易日不算
 - Library 取起點之前的 600 個交易日,不足 600 個交易日的股票不執行。這兩個數字設定在 `backend/app/runs.py` 的 `RunConfig`
-- 演算法的設定值在 `backend/mdrsmap/config.py`,預設為論文的值
+- 演算法的設定值在 `backend/mdrsmap/config.py`,預設取自論文與 R 示範程式
 
 同一支股票同一個 Horizon 的第二次以後的執行:
 
