@@ -11,6 +11,7 @@
 """
 
 import time
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
@@ -18,6 +19,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+from app import store
 from app.main import create_app
 from app.market import DAILY_DTYPES, QuotaExceededError, SourceUnavailableError
 from app.runs import run
@@ -95,6 +97,20 @@ def _run_to_result(client: TestClient, re_search: bool = False) -> dict:
     ended = _wait_until_done(client, job["id"])
     assert ended["status"] == "succeeded", ended["error"]
     return client.get("/api/results/2330/10").json()
+
+
+def _save_a_result_as_v0_1_0(source, database, run_config, calendar) -> None:
+    """以 calendar 的今天執行一次,再把資料庫改回 v0.1.0 的結構版本。
+
+    改完之後,資料庫裡的結果就像是 v0.1.0 存的,服務下次啟動時會從 v0.1.0 升級。
+    v0.1.0 把結構更新到第 2 個 migration,之後的 migration 只清資料、不改結構,
+    所以改回版本號就等於 v0.1.0 留下的資料庫。之後的 migration 改了結構時,
+    這個做法就不成立。
+    """
+    with TestClient(create_app(source, database, run_config, calendar.today)) as client:
+        _run_to_result(client)
+    with closing(store.connect(database)) as connection:
+        connection.execute("PRAGMA user_version = 2")
 
 
 def test_health(client):
@@ -218,6 +234,68 @@ def test_re_search_starts_over_from_a_new_start(client, calendar, daily, run_con
     )
     # 從新的起點到今天共 lookback_days + 1 天,最後 Horizon 天是 Forecast,其餘計分
     assert result["backtest"]["scored_days"] == run_config.lookback_days + 1 - 10
+
+
+def test_upgrade_from_v0_1_0_clears_saved_results(
+    fake_source, database, run_config, calendar
+):
+    _save_a_result_as_v0_1_0(fake_source, database, run_config, calendar)
+
+    with TestClient(
+        create_app(fake_source, database, run_config, calendar.today)
+    ) as client:
+        assert client.get("/api/results/2330/10").status_code == 404
+        assert client.get("/api/results").json() == []
+
+
+def test_run_after_upgrade_from_v0_1_0_searches_again_from_a_new_start(
+    fake_source, database, run_config, calendar, daily
+):
+    calendar.day = daily.index[-6].date()
+    _save_a_result_as_v0_1_0(fake_source, database, run_config, calendar)
+
+    calendar.day = daily.index[-1].date()
+    with TestClient(
+        create_app(fake_source, database, run_config, calendar.today)
+    ) as client:
+        result = _run_to_result(client)
+
+    assert result["search_date"] == calendar.day.isoformat()
+    assert (
+        result["start"] == daily.index[-1 - run_config.lookback_days].date().isoformat()
+    )
+
+
+def test_run_after_upgrade_from_v0_1_0_on_the_same_day_produces_a_new_result(
+    fake_source, database, run_config, calendar
+):
+    _save_a_result_as_v0_1_0(fake_source, database, run_config, calendar)
+
+    with TestClient(
+        create_app(fake_source, database, run_config, calendar.today)
+    ) as client:
+        _wait_until_done(client, _start(client, "2330"))
+
+        assert client.get("/api/results/2330/10").status_code == 200
+
+
+def test_run_after_upgrade_from_v0_1_0_requests_only_days_after_stored_data(
+    fake_source, database, run_config, calendar, daily
+):
+    stored_until = daily.index[-6].date()
+    calendar.day = stored_until
+    _save_a_result_as_v0_1_0(fake_source, database, run_config, calendar)
+
+    calendar.day = daily.index[-1].date()
+    with TestClient(
+        create_app(fake_source, database, run_config, calendar.today)
+    ) as client:
+        _run_to_result(client)
+
+    assert fake_source.requests()[-1] == (
+        stored_until + timedelta(days=1),
+        calendar.day,
+    )
 
 
 def test_job_without_horizon_uses_10(database, run_config):

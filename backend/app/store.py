@@ -70,6 +70,16 @@ _MIGRATIONS = [
     );
     DELETE FROM predictions;
     """,
+    # 演算法改成以發表的 MDR S-map 為準。舊版存的參數是舊演算法找到的。
+    # 新版沿用這些參數只會算出沒有意義的結果,而且不會報錯。這個 migration 因此:
+    # - 刪掉已存的 Search 與逐日預測,下一次執行就會重新做 Search
+    # - 刪掉成功的工作:同一天再執行時,API 會直接回傳它,但它的結果已經不在了
+    # - 不動每日市場資料,重新做 Search 時就不必重抓
+    """
+    DELETE FROM searches;
+    DELETE FROM predictions;
+    DELETE FROM jobs WHERE status = 'succeeded';
+    """,
 ]
 
 # 標準每日資料表的欄名,以逗號分隔,直接放進 SQL。
